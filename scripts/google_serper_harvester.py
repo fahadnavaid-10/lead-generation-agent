@@ -40,7 +40,14 @@ from app.resolve.entity_match import extract_domain, clean_biz_name, PLATFORM_DO
 from app.collectors.abn_lookup import ABNLookupService
 from app.scoring import calculate_lead_score
 from scripts.abn_bulk_stream import derive_display_name
-from scripts.australian_taxonomy import EXPANDED_TRADES, EXPANDED_LOCATIONS
+from scripts.australian_taxonomy import (
+    EXPANDED_TRADES,
+    EXPANDED_LOCATIONS,
+    NEW_TRADES,
+    NEW_LOCATIONS,
+    PILOT_TRADES,
+    PILOT_CITIES,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -57,6 +64,16 @@ SERPER_SEARCH_URL = "https://google.serper.dev/search"
 
 TRADES = EXPANDED_TRADES
 CITIES = EXPANDED_LOCATIONS
+
+
+def get_active_harvest_grid():
+    """Selects (trades, cities, mode_label) based on HARVEST_MODE env var (default: pilot)."""
+    mode = os.getenv("HARVEST_MODE", "pilot").strip().lower()
+    if mode == "legacy":
+        return TRADES, CITIES, "legacy"
+    if mode == "full":
+        return TRADES + NEW_TRADES, CITIES + NEW_LOCATIONS, "full"
+    return PILOT_TRADES, PILOT_CITIES, "pilot"
 COMPLETED_QUERIES_FILE = Path("data/completed_serper_queries.json")
 ENGINE_STATE_FILE = Path("data/engine_state.json")
 
@@ -139,11 +156,70 @@ class SerperLeadHarvester:
         self.abn_service = ABNLookupService()
         self.seen_domains: Set[str] = set()
         self.seen_phones: Set[str] = set()
+        self.seen_place_ids: Set[str] = set()
+        self.seen_cids: Set[str] = set()
+        self.seen_abns: Set[str] = set()
+        self._ensure_harvester_schema()
         self.completed_queries: Set[str] = self._load_completed_queries()
         self._load_existing_keys()
         self.last_alert_time: float = 0.0
         self.alert_active: bool = False
         self.session_queries_count: int = 0
+
+    def _ensure_harvester_schema(self):
+        """Ensure unique dedupe columns/indexes on businesses and the serper_yield_log table."""
+        try:
+            self.execute_sql("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS place_id TEXT;")
+            self.execute_sql("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS cid TEXT;")
+            self.execute_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_businesses_place_id "
+                "ON businesses (place_id) WHERE place_id IS NOT NULL;"
+            )
+            self.execute_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_businesses_cid "
+                "ON businesses (cid) WHERE cid IS NOT NULL;"
+            )
+            self.execute_sql("""
+                CREATE TABLE IF NOT EXISTS serper_yield_log (
+                    id SERIAL PRIMARY KEY,
+                    trade TEXT NOT NULL,
+                    city TEXT NOT NULL,
+                    state TEXT,
+                    results_returned INT DEFAULT 0,
+                    new_inserted INT DEFAULT 0,
+                    skipped_existing INT DEFAULT 0,
+                    new_with_au_mobile INT DEFAULT 0,
+                    credits_used INT DEFAULT 1,
+                    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+        except Exception as e:
+            logger.warning(f"Schema migration warning in harvester: {e}")
+
+    def _log_query_yield(
+        self,
+        trade: str,
+        city: str,
+        state: str,
+        results_returned: int,
+        new_inserted: int,
+        skipped_existing: int,
+        new_with_au_mobile: int,
+        credits_used: int = 1,
+    ):
+        try:
+            self.execute_sql(f"""
+                INSERT INTO serper_yield_log (
+                    trade, city, state, results_returned, new_inserted,
+                    skipped_existing, new_with_au_mobile, credits_used
+                ) VALUES (
+                    {escape_sql(trade)}, {escape_sql(city)}, {escape_sql(state)},
+                    {int(results_returned)}, {int(new_inserted)},
+                    {int(skipped_existing)}, {int(new_with_au_mobile)}, {int(credits_used)}
+                );
+            """)
+        except Exception as e:
+            logger.warning(f"Failed to record yield log for '{trade} in {city}': {e}")
 
     def _load_completed_queries(self) -> Set[str]:
         queries = set()
@@ -245,7 +321,21 @@ class SerperLeadHarvester:
             for p in phones:
                 if p[0]:
                     self.seen_phones.add(p[0])
-            logger.info(f"Loaded {len(self.seen_domains)} existing domains and {len(self.seen_phones)} existing phones from Neon.")
+
+            place_rows = self.execute_sql("SELECT place_id, cid, abn FROM businesses WHERE place_id IS NOT NULL OR cid IS NOT NULL OR abn IS NOT NULL;")
+            for r in place_rows:
+                if r[0]:
+                    self.seen_place_ids.add(str(r[0]))
+                if r[1]:
+                    self.seen_cids.add(str(r[1]))
+                if r[2]:
+                    self.seen_abns.add(str(r[2]))
+
+            logger.info(
+                f"Loaded {len(self.seen_domains)} domains, {len(self.seen_phones)} phones, "
+                f"{len(self.seen_place_ids)} place_ids, {len(self.seen_cids)} cids, "
+                f"{len(self.seen_abns)} ABNs from Neon."
+            )
         except Exception as e:
             logger.warning(f"Failed to pre-load existing keys: {e}")
 
@@ -641,14 +731,48 @@ class SerperLeadHarvester:
         except Exception as e:
             logger.error(f"Error saving FB snippet lead '{name}': {e}")
 
-    def harvest_place(self, place: Dict[str, Any], trade: str, default_city: str, default_state: str):
+    def _find_existing_business_id(
+        self,
+        place_id: Optional[str] = None,
+        cid: Optional[str] = None,
+        phone: Optional[str] = None,
+        abn: Optional[str] = None,
+        domain: Optional[str] = None,
+    ) -> Optional[int]:
+        """Dedupe lookup order: Google place_id/cid -> normalized phone -> ABN -> domain."""
+        if place_id:
+            res = self.execute_sql(f"SELECT id FROM businesses WHERE place_id = {escape_sql(place_id)} LIMIT 1;")
+            if res:
+                return res[0][0]
+        if cid:
+            res = self.execute_sql(f"SELECT id FROM businesses WHERE cid = {escape_sql(cid)} LIMIT 1;")
+            if res:
+                return res[0][0]
+        if phone:
+            res = self.execute_sql(f"SELECT id FROM businesses WHERE phone_e164 = {escape_sql(phone)} LIMIT 1;")
+            if res:
+                return res[0][0]
+        if abn:
+            res = self.execute_sql(f"SELECT id FROM businesses WHERE abn = {escape_sql(abn)} LIMIT 1;")
+            if res:
+                return res[0][0]
+        if domain:
+            res = self.execute_sql(f"SELECT id FROM businesses WHERE domain = {escape_sql(domain.lower())} LIMIT 1;")
+            if res:
+                return res[0][0]
+        return None
+
+    def harvest_place(self, place: Dict[str, Any], trade: str, default_city: str, default_state: str) -> Dict[str, Any]:
         raw_name = place.get("title", "").strip()
         if not raw_name:
-            return
+            return {"status": "filtered", "has_au_mobile": False}
 
         name = clean_biz_title(raw_name)
         if not name:
             name = raw_name
+
+        place_id = (place.get("placeId") or place.get("place_id") or "").strip() or None
+        cid = str(place.get("cid")).strip() if place.get("cid") else None
 
         raw_phone = place.get("phoneNumber", "")
         norm_phone = normalize_au_phone(raw_phone) if raw_phone else None
@@ -664,13 +788,17 @@ class SerperLeadHarvester:
 
         # High Quality Gate: Must have an authentic Australian phone or a dedicated business website
         if not norm_phone and not website:
-            return
+            return {"status": "filtered", "has_au_mobile": False}
 
-        # Deduplication check
-        if domain and domain.lower() in self.seen_domains:
-            return
+        # Fast in-memory dedupe check: place_id/cid -> normalized phone -> domain
+        if place_id and place_id in self.seen_place_ids:
+            return {"status": "skipped", "has_au_mobile": False}
+        if cid and cid in self.seen_cids:
+            return {"status": "skipped", "has_au_mobile": False}
         if norm_phone and norm_phone in self.seen_phones:
-            return
+            return {"status": "skipped", "has_au_mobile": False}
+        if domain and domain.lower() in self.seen_domains:
+            return {"status": "skipped", "has_au_mobile": False}
 
         address = place.get("address", "")
         suburb, state, postcode = parse_au_address(address, default_state=default_state, default_suburb=default_city)
@@ -761,76 +889,73 @@ class SerperLeadHarvester:
         lead_stage = "enriched" if (published_email or primary_phone) else "discovered"
         trust_level = "verified"
 
-        # Database Insertion / Upsert
+        # Database Insertion (skip if already exists by place_id/cid -> phone -> abn -> domain)
         try:
-            # Check if domain or phone already exists in DB
-            existing_id = None
-            if domain:
-                res = self.execute_sql(f"SELECT id FROM businesses WHERE domain = {escape_sql(domain)} LIMIT 1;")
-                if res:
-                    existing_id = res[0][0]
-            if not existing_id and primary_phone:
-                res = self.execute_sql(f"SELECT id FROM businesses WHERE phone_e164 = {escape_sql(primary_phone)} LIMIT 1;")
-                if res:
-                    existing_id = res[0][0]
+            if (abn and abn in self.seen_abns) or (primary_phone and primary_phone in self.seen_phones):
+                return {"status": "skipped", "has_au_mobile": False}
+
+            existing_id = self._find_existing_business_id(
+                place_id=place_id,
+                cid=cid,
+                phone=primary_phone,
+                abn=abn,
+                domain=domain,
+            )
 
             if existing_id:
-                # Update existing
-                update_sql = f"""
-                    UPDATE businesses
-                    SET phone_e164 = COALESCE(phone_e164, {escape_sql(primary_phone)}),
-                        phone_type = COALESCE(phone_type, {escape_sql(phone_type)}),
-                        has_mobile = COALESCE(has_mobile, FALSE) OR {escape_sql(has_mobile)},
-                        website = COALESCE(website, {escape_sql(website)}),
-                        domain = COALESCE(domain, {escape_sql(domain)}),
-                        website_live = COALESCE(website_live, FALSE) OR {escape_sql(website_live)},
-                        email_published = COALESCE(email_published, {escape_sql(published_email)}),
-                        email_status = CASE WHEN {escape_sql(published_email)} IS NOT NULL THEN 'Valid (syntax passed)' ELSE email_status END,
-                        abn = COALESCE(abn, {escape_sql(abn)}),
-                        entity_type = COALESCE(entity_type, {escape_sql(entity_type)}),
-                        abn_status = COALESCE(abn_status, {escape_sql(abn_status)}),
-                        score = GREATEST(score, {score}),
-                        tier = CASE WHEN {escape_sql(tier)} = 'Premium A' THEN 'Premium A' 
-                                    WHEN {escape_sql(tier)} = 'Premium B' AND tier != 'Premium A' THEN 'Premium B' 
-                                    ELSE tier END,
-                        lead_stage = 'enriched',
-                        last_enriched_at = CURRENT_TIMESTAMP,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE id = {existing_id};
-                """
-                self.execute_sql(update_sql)
-                biz_id = existing_id
-                action = "UPDATED"
-            else:
-                # Insert new
-                source_names_arr = "ARRAY['google_maps', 'serper']"
-                if published_email or crawled_mobile:
-                    source_names_arr = "ARRAY['google_maps', 'website_crawl', 'serper']"
+                if place_id:
+                    self.seen_place_ids.add(place_id)
+                if cid:
+                    self.seen_cids.add(cid)
+                if primary_phone:
+                    self.seen_phones.add(primary_phone)
+                if abn:
+                    self.seen_abns.add(abn)
+                if domain:
+                    self.seen_domains.add(domain.lower())
+                return {"status": "skipped", "has_au_mobile": False}
 
-                insert_sql = f"""
-                    INSERT INTO businesses (
-                        business_name, normalized_name, trading_name, entity_type,
-                        abn, abn_status, state, suburb, postcode, address, trade,
-                        phone_e164, phone_type, has_mobile, website, domain, website_live,
-                        email_published, email_status,
-                        owner_name_full, owner_display_name, owner_role, owner_source, owner_verified,
-                        score, tier, lead_stage, trust_level, source_names,
-                        created_at, updated_at, last_enriched_at
-                    ) VALUES (
-                        {escape_sql(name)}, {escape_sql(norm_name)}, {escape_sql(name)}, {escape_sql(entity_type)},
-                        {escape_sql(abn)}, {escape_sql(abn_status)}, {escape_sql(state)}, {escape_sql(suburb)}, {escape_sql(postcode)}, {escape_sql(address)}, {escape_sql(trade)},
-                        {escape_sql(primary_phone)}, {escape_sql(phone_type)}, {escape_sql(has_mobile)}, {escape_sql(website)}, {escape_sql(domain)}, {escape_sql(website_live)},
-                        {escape_sql(published_email)}, {escape_sql('Valid (syntax passed)' if published_email else None)},
-                        {escape_sql(owner_name_full)}, {escape_sql(owner_display_name)}, {escape_sql(owner_role)}, {escape_sql(owner_source)}, {escape_sql(owner_verified)},
-                        {score}, {escape_sql(tier)}, {escape_sql(lead_stage)}, {escape_sql(trust_level)}, {source_names_arr},
-                        CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
-                    ) RETURNING id;
-                """
-                res = self.execute_sql(insert_sql)
-                biz_id = res[0][0]
-                action = "INSERTED"
+            source_names_arr = "ARRAY['google_maps', 'serper']"
+            if published_email or crawled_mobile:
+                source_names_arr = "ARRAY['google_maps', 'website_crawl', 'serper']"
+
+            insert_sql = f"""
+                INSERT INTO businesses (
+                    business_name, normalized_name, trading_name, entity_type,
+                    abn, abn_status, state, suburb, postcode, address, trade,
+                    phone_e164, phone_type, has_mobile, website, domain, website_live,
+                    email_published, email_status,
+                    owner_name_full, owner_display_name, owner_role, owner_source, owner_verified,
+                    score, tier, lead_stage, trust_level, source_names,
+                    place_id, cid,
+                    created_at, updated_at, last_enriched_at
+                ) VALUES (
+                    {escape_sql(name)}, {escape_sql(norm_name)}, {escape_sql(name)}, {escape_sql(entity_type)},
+                    {escape_sql(abn)}, {escape_sql(abn_status)}, {escape_sql(state)}, {escape_sql(suburb)}, {escape_sql(postcode)}, {escape_sql(address)}, {escape_sql(trade)},
+                    {escape_sql(primary_phone)}, {escape_sql(phone_type)}, {escape_sql(has_mobile)}, {escape_sql(website)}, {escape_sql(domain)}, {escape_sql(website_live)},
+                    {escape_sql(published_email)}, {escape_sql('Valid (syntax passed)' if published_email else None)},
+                    {escape_sql(owner_name_full)}, {escape_sql(owner_display_name)}, {escape_sql(owner_role)}, {escape_sql(owner_source)}, {escape_sql(owner_verified)},
+                    {score}, {escape_sql(tier)}, {escape_sql(lead_stage)}, {escape_sql(trust_level)}, {source_names_arr},
+                    {escape_sql(place_id)}, {escape_sql(cid)},
+                    CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                )
+                ON CONFLICT DO NOTHING
+                RETURNING id;
+            """
+            res = self.execute_sql(insert_sql)
+            if not res:
+                return {"status": "skipped", "has_au_mobile": False}
+
+            biz_id = res[0][0]
+            action = "INSERTED"
 
             # Add to local cache to prevent re-querying
+            if place_id:
+                self.seen_place_ids.add(place_id)
+            if cid:
+                self.seen_cids.add(cid)
+            if abn:
+                self.seen_abns.add(abn)
             if domain:
                 self.seen_domains.add(domain.lower())
             if primary_phone:
@@ -861,26 +986,30 @@ class SerperLeadHarvester:
             email_flag = f"[EMAIL: {published_email}]" if published_email else ""
             owner_flag = f"[OWNER: {owner_display_name}]" if owner_display_name else ""
             logger.info(f"[{action}] #{biz_id} | {name} ({state}) | {trade.upper()} | {tier} (Score: {score}) | {mob_flag} {primary_phone or 'No phone'} {email_flag} {owner_flag}")
+            return {"status": "inserted", "has_au_mobile": has_mobile}
 
         except Exception as e:
             logger.error(f"DB error saving lead '{name}': {e}")
+            return {"status": "error", "has_au_mobile": False}
 
     def run_continuous_harvest(self):
+        active_trades, active_cities, mode_label = get_active_harvest_grid()
         logger.info("================================================================================")
-        logger.info("   AUSTRALIAN NATIONWIDE LEAD HARVESTER (EXPANDED GRID + AUTO-RESUME)")
+        logger.info(f"   AUSTRALIAN NATIONWIDE LEAD HARVESTER (MODE: {mode_label.upper()})")
         logger.info("================================================================================")
-        logger.info(f"Targeting {len(TRADES)} Niches across {len(CITIES)} Australian Commercial Suburbs & Hubs.")
+        logger.info(f"Targeting {len(active_trades)} Niches across {len(active_cities)} Cities ({len(active_trades) * len(active_cities)} cells).")
         logger.info(f"Already completed {len(self.completed_queries)} unique search markets.")
         logger.info("================================================================================")
 
         cycle = 0
         while True:
             cycle += 1
-            logger.info(f"\n--- Starting Harvest Cycle #{cycle} ---")
-            for city_obj in CITIES:
+            active_trades, active_cities, mode_label = get_active_harvest_grid()
+            logger.info(f"\n--- Starting Harvest Cycle #{cycle} [mode={mode_label}] ---")
+            for city_obj in active_cities:
                 city = city_obj["city"]
                 state = city_obj["state"]
-                for trade in TRADES:
+                for trade in active_trades:
                     while is_engine_paused():
                         logger.info("[PAUSED] Harvester is paused by user. Standing by...")
                         time.sleep(5)
@@ -931,9 +1060,34 @@ class SerperLeadHarvester:
                         places = self.query_google_places(trade=trade, city=city, state=state)
 
                     logger.info(f"-> Serper returned {len(places)} listings for {trade} in {city}.")
+                    new_inserted = 0
+                    skipped_existing = 0
+                    new_with_au_mobile = 0
                     for place in places:
-                        self.harvest_place(place, trade=trade, default_city=city, default_state=state)
+                        res = self.harvest_place(place, trade=trade, default_city=city, default_state=state) or {}
+                        st = res.get("status")
+                        if st == "inserted":
+                            new_inserted += 1
+                            if res.get("has_au_mobile"):
+                                new_with_au_mobile += 1
+                        elif st == "skipped":
+                            skipped_existing += 1
                         time.sleep(0.5)  # Respectful pacing between website crawls
+
+                    self._log_query_yield(
+                        trade=trade,
+                        city=city,
+                        state=state,
+                        results_returned=len(places),
+                        new_inserted=new_inserted,
+                        skipped_existing=skipped_existing,
+                        new_with_au_mobile=new_with_au_mobile,
+                        credits_used=1,
+                    )
+                    logger.info(
+                        f"   [YIELD] {trade} | {city} {state}: returned={len(places)}, "
+                        f"new={new_inserted}, skipped={skipped_existing}, 04_mobile={new_with_au_mobile}"
+                    )
                     
                     time.sleep(1.0)  # Serper API rate spacing
 
