@@ -152,8 +152,7 @@ first, then new ones.
 3. **Check the workers are running.** The supervisor and enrichment worker last
    reported on 16 December. New leads only get a Facebook link once the enrichment
    worker has crawled their website.
-4. **Check the VPS for local code changes.** The VPS supervisor runs a worker
-   (`gemini_search_enricher`) that isn't in the repo, so its code differs from GitHub:
+4. **Check the VPS for local code changes:**
 
    ```bash
    cd /opt/leadgen && git status --short
@@ -361,6 +360,7 @@ The scheduler replaces `supervisor.py`. It's a block of cron jobs, kept in
 | `enrichment_worker` | Always on | `scripts/enrichment_worker.py` |
 | `serper_harvester` | Always on | `scripts/google_serper_harvester.py` |
 | `system_heartbeat` | Always on | `scripts/system_heartbeat.py` |
+| `gemini_search_enricher` | Always on | `scripts/enrich_lead_gemini_search.py`: fills in missing lead details, 100 leads at a time, without using Serper credits |
 | `fb_links` | Daily, midnight | Finds Facebook links for up to 5,000 leads |
 | `fb_pages` | Daily, 2am | Reads up to 500 Facebook pages, oldest leads first (about 85 minutes) |
 | `health_check` | Every 15 minutes | Checks the workers and emails you if something is wrong |
@@ -429,13 +429,14 @@ and leaves your other lines alone. Running it again updates the block.
 bash deploy/scheduler.sh status
 ```
 
-The three always-on workers should show `running`.
+The four always-on workers should show `running`. `gemini_search_enricher` needs
+`GEMINI_API_KEY` or `GEMINI_API_KEYS` in `.env`; without one it stops straight away, and
+`logs/gemini_search_enricher.log` says so.
 
 ### Other workers
 
-- **The VPS's `gemini_search_enricher`** isn't in this repo's supervisor, so it isn't in
-  the schedule. To keep it, add a line to `deploy/crontab.template` with the same
-  arguments the VPS uses now, then run `bash deploy/scheduler.sh install` again.
+- **The harvester** searches only the pilot trades and cities by default. Set
+  `HARVEST_MODE=full` or `HARVEST_MODE=legacy` in `.env` for the wider lists.
 - **The dashboard and web app** aren't part of this schedule. Keep running them the way
   you do now.
 

@@ -9,9 +9,11 @@ MAILTO=""
 @reboot     sleep 60 && /bin/bash @APP_DIR@/deploy/run_job.sh enrichment_worker scripts/enrichment_worker.py
 @reboot     sleep 60 && /bin/bash @APP_DIR@/deploy/run_job.sh serper_harvester scripts/google_serper_harvester.py
 @reboot     sleep 60 && /bin/bash @APP_DIR@/deploy/run_job.sh system_heartbeat scripts/system_heartbeat.py
+@reboot     sleep 60 && /bin/bash @APP_DIR@/deploy/run_job.sh gemini_search_enricher scripts/enrich_lead_gemini_search.py --from-db --limit 100 --no-serper --save --daemon
 */5 * * * * /bin/bash @APP_DIR@/deploy/run_job.sh enrichment_worker scripts/enrichment_worker.py
 */5 * * * * /bin/bash @APP_DIR@/deploy/run_job.sh serper_harvester scripts/google_serper_harvester.py
 */5 * * * * /bin/bash @APP_DIR@/deploy/run_job.sh system_heartbeat scripts/system_heartbeat.py
+*/5 * * * * /bin/bash @APP_DIR@/deploy/run_job.sh gemini_search_enricher scripts/enrich_lead_gemini_search.py --from-db --limit 100 --no-serper --save --daemon
 
 # Facebook scraper, daily (VPS time zone).
 # Midnight: find Facebook links on websites. 2am: read up to 500 Facebook pages.

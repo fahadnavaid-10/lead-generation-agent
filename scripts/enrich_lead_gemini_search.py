@@ -44,6 +44,7 @@ from bs4 import BeautifulSoup
 from google import genai
 from google.genai import types
 
+from app.pg import connect as pg_connect
 from app.enrich.founder_extract import validate_person_name
 from app.enrich.website_crawler import WebsiteCrawler
 from app.verify.phone_verify import is_au_mobile, verify_phone_number
@@ -330,19 +331,7 @@ Strict Rules:
 
 
 def get_pg_connection():
-    import pg8000.native
-    db_url = os.getenv("DATABASE_URL")
-    if not db_url:
-        raise RuntimeError("DATABASE_URL missing in .env")
-    p = urllib.parse.urlparse(db_url)
-    return pg8000.native.Connection(
-        user=p.username,
-        password=p.password,
-        host=p.hostname,
-        port=p.port or 5432,
-        database=p.path[1:],
-        ssl_context=True,
-    )
+    return pg_connect()
 
 
 def ensure_gemini_columns(pg):

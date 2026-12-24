@@ -9,9 +9,7 @@ Prints per-trade metrics from `serper_yield_log` sorted by new leads per credit:
   - % with 04 mobile
 """
 
-import os
 import sys
-import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -19,22 +17,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from dotenv import load_dotenv
 load_dotenv()
 
-import pg8000.native
+from app.pg import connect as pg_connect
 
 
 def get_pg_connection():
-    db_url = os.getenv("DATABASE_URL")
-    if not db_url:
-        raise ValueError("DATABASE_URL missing in .env")
-    parsed = urllib.parse.urlparse(db_url)
-    return pg8000.native.Connection(
-        user=parsed.username,
-        password=parsed.password,
-        host=parsed.hostname,
-        port=parsed.port or 5432,
-        database=parsed.path[1:],
-        ssl_context=True,
-    )
+    return pg_connect()
 
 
 def print_yield_report():

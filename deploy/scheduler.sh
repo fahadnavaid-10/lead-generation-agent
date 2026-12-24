@@ -13,7 +13,7 @@ set -euo pipefail
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BEGIN="# >>> leadgen scheduler >>>"
 END="# <<< leadgen scheduler <<<"
-JOBS="enrichment_worker serper_harvester system_heartbeat fb_links fb_pages health_check"
+JOBS="enrichment_worker serper_harvester system_heartbeat gemini_search_enricher fb_links fb_pages health_check"
 
 current_without_block() {
     # "crontab -l" fails when the user has no crontab yet; that just means it's empty.
@@ -51,7 +51,7 @@ case "${1:-}" in
     stop)
         current_without_block | crontab -
         pkill -f "$APP_DIR/deploy/run_job.sh" 2>/dev/null || true
-        for script in enrichment_worker google_serper_harvester system_heartbeat find_facebook_links enrich_facebook_pages health_check; do
+        for script in enrichment_worker google_serper_harvester system_heartbeat enrich_lead_gemini_search find_facebook_links enrich_facebook_pages health_check; do
             pkill -f "scripts/$script.py" 2>/dev/null || true
         done
         echo "Schedule removed and jobs stopped."
@@ -61,7 +61,7 @@ case "${1:-}" in
         for job in $JOBS; do
             if running "$job"; then state="running"; else state="-"; fi
             last=$(tail -n 1 "$APP_DIR/logs/$job.log" 2>/dev/null | cut -c1-110 || true)
-            printf '%-18s %-8s %s\n' "$job" "$state" "$last"
+            printf '%-23s %-8s %s\n' "$job" "$state" "$last"
         done
         ;;
     *)
