@@ -25,6 +25,7 @@ if sys.stdout.encoding != 'utf-8':
 
 import httpx
 import pg8000.native
+from app.pg import connect as pg_connect
 
 from app.enrich.website_crawler import WebsiteCrawler
 from app.enrich.contact_extract import (
@@ -75,15 +76,7 @@ def get_pg_connection():
     db_url = os.getenv("DATABASE_URL")
     if not db_url:
         raise ValueError("DATABASE_URL missing in .env")
-    parsed = urllib.parse.urlparse(db_url)
-    return pg8000.native.Connection(
-        user=parsed.username,
-        password=parsed.password,
-        host=parsed.hostname,
-        port=parsed.port or 5432,
-        database=parsed.path[1:],
-        ssl_context=True,
-    )
+    return pg_connect(db_url)
 
 
 def escape_sql(val):

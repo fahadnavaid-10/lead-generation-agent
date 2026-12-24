@@ -1,0 +1,26 @@
+# >>> leadgen scheduler >>>
+# Managed by deploy/scheduler.sh: edit deploy/crontab.template and run
+# "deploy/scheduler.sh install" again instead of editing these lines by hand.
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+MAILTO=""
+
+# Always-on workers: started at boot, and started again within 5 minutes if they stop.
+@reboot     sleep 60 && /bin/bash @APP_DIR@/deploy/run_job.sh enrichment_worker scripts/enrichment_worker.py
+@reboot     sleep 60 && /bin/bash @APP_DIR@/deploy/run_job.sh serper_harvester scripts/google_serper_harvester.py
+@reboot     sleep 60 && /bin/bash @APP_DIR@/deploy/run_job.sh system_heartbeat scripts/system_heartbeat.py
+*/5 * * * * /bin/bash @APP_DIR@/deploy/run_job.sh enrichment_worker scripts/enrichment_worker.py
+*/5 * * * * /bin/bash @APP_DIR@/deploy/run_job.sh serper_harvester scripts/google_serper_harvester.py
+*/5 * * * * /bin/bash @APP_DIR@/deploy/run_job.sh system_heartbeat scripts/system_heartbeat.py
+
+# Facebook scraper, daily (VPS time zone).
+# Midnight: find Facebook links on websites. 2am: read up to 500 Facebook pages.
+0 0 * * *   /bin/bash @APP_DIR@/deploy/run_job.sh fb_links scripts/find_facebook_links.py --limit 5000 --write
+0 2 * * *   /bin/bash @APP_DIR@/deploy/run_job.sh fb_pages scripts/enrich_facebook_pages.py scrape --limit 500
+
+# Health check every 15 minutes; emails ALERT_EMAIL_TO if SMTP is set in .env.
+*/15 * * * * /bin/bash @APP_DIR@/deploy/run_job.sh health_check scripts/health_check.py
+
+# Rotate logs daily: keeps 14 days, and rotates any log over 50 MB.
+30 3 * * *  /usr/sbin/logrotate -s @APP_DIR@/run/logrotate.state @APP_DIR@/run/logrotate.conf
+# <<< leadgen scheduler <<<

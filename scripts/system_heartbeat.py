@@ -9,6 +9,7 @@ import pg8000.native
 from dotenv import load_dotenv
 
 sys.path.insert(0, ".")
+from app.pg import connect as pg_connect
 load_dotenv()
 
 if sys.stdout.encoding != 'utf-8':
@@ -46,15 +47,7 @@ def get_pg_connection():
     db_url = os.getenv("DATABASE_URL")
     if not db_url:
         raise ValueError("DATABASE_URL missing in .env")
-    parsed = urllib.parse.urlparse(db_url)
-    return pg8000.native.Connection(
-        user=parsed.username,
-        password=parsed.password,
-        host=parsed.hostname,
-        port=parsed.port or 5432,
-        database=parsed.path[1:],
-        ssl_context=True,
-    )
+    return pg_connect(db_url)
 
 def take_stats_snapshot(pg):
     try:

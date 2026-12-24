@@ -95,3 +95,6 @@ Desktop.ini
 frontend/node_modules/
 frontend/.next/
 frontend/out/
+
+# Scheduler locks and state (deploy/scheduler.sh)
+run/

@@ -1,0 +1,10 @@
+@APP_DIR@/logs/*.log @APP_DIR@/supervisor.log {
+    daily
+    maxsize 50M
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

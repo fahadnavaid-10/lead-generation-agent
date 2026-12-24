@@ -17,9 +17,12 @@ email, but a new mobile does replace a landline. Previous values are recorded in
 import argparse
 import json
 import logging
+import os
+import subprocess
 import sys
+import threading
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -44,6 +47,11 @@ CHANGES_FILE = ROOT / "data" / "fb_page_changes.jsonl"
 SOURCE = "facebook_page"
 MAX_CONSECUTIVE_FAILURES = 3
 RETRYABLE = {"blocked", "login_wall", "error"}
+MAX_ATTEMPTS = 3
+BLOCK_PAUSE = timedelta(hours=24)
+PAGE_TIMEOUT_SEC = 120
+STUCK_EXIT_CODE = 3
+MAX_RESTARTS = 5
 TIER_RANK = {"Low": 0, "Standard": 1, "Premium B": 2, "Premium A": 3}
 
 FB_URL_SQL = "COALESCE(NULLIF(TRIM(facebook_url), ''), social_links->>'facebook')"
@@ -67,8 +75,40 @@ def append_jsonl(path: Path, row: Dict[str, Any]) -> None:
         f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
 
 
+def run_with_restarts(script: str, args: List[str], limit: int, progress_file: Path) -> int:
+    """Run the job in a child process, starting it again if it had to stop because it got stuck."""
+    target = len(read_jsonl(progress_file)) + limit
+    code = 0
+    for _ in range(MAX_RESTARTS + 1):
+        remaining = target - len(read_jsonl(progress_file))
+        if remaining <= 0:
+            break
+        code = subprocess.call([sys.executable, script, *args, "--limit", str(remaining), "--no-restart"])
+        if code != STUCK_EXIT_CODE:
+            break
+        logger.warning("The job got stuck and was stopped. Starting it again.")
+    return code
+
+
 def latest_results() -> Dict[int, Dict[str, Any]]:
     return {r["lead_id"]: r for r in read_jsonl(RESULTS_FILE)}
+
+
+def pending(targets: List[Dict[str, Any]], history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Unchecked leads first, then failed ones, so dead links cannot hold up the queue."""
+    finished = {r["lead_id"] for r in history if r["status"] not in RETRYABLE}
+    # Being blocked says nothing about the lead itself, so it doesn't use up an attempt.
+    failed = Counter(r["lead_id"] for r in history if r["status"] in RETRYABLE - {"blocked"})
+    todo = [t for t in targets if t["id"] not in finished and failed[t["id"]] < MAX_ATTEMPTS]
+    return sorted(todo, key=lambda t: failed[t["id"]])  # stable: keeps id order
+
+
+def paused_until(history: List[Dict[str, Any]]) -> Optional[datetime]:
+    """When Facebook last blocked us, wait a day before opening another page."""
+    blocked = [datetime.fromisoformat(r["checked_at"]) for r in history if r["status"] == "blocked"]
+    if blocked and max(blocked) + BLOCK_PAUSE > datetime.now(timezone.utc):
+        return max(blocked) + BLOCK_PAUSE
+    return None
 
 
 def blank(value: Optional[str]) -> bool:
@@ -144,12 +184,29 @@ def rescore(lead: Dict[str, Any], mobile: Optional[str], email: Optional[str], e
     return max(score, lead["score"] or 0), tier
 
 
-def scrape(limit: int, delay: float, headed: bool) -> Counter:
-    done = {i for i, r in latest_results().items() if r["status"] not in RETRYABLE}
-    targets = [t for t in load_targets() if t["id"] not in done]
-    logger.info("%d leads left to check; processing up to %d.", len(targets), limit)
+def stop_stuck_page(lead_id: int, url: str) -> None:
+    """A frozen browser cannot be interrupted, so record the failure and end the process."""
+    append_jsonl(RESULTS_FILE, {
+        "lead_id": lead_id, "url": url, "checked_at": datetime.now(timezone.utc).isoformat(),
+        "status": "error", "error": "page got stuck",
+    })
+    logger.error("#%s got stuck on %s.", lead_id, url)
+    logging.shutdown()
+    os._exit(STUCK_EXIT_CODE)
 
+
+def scrape(limit: int, delay: float, headed: bool) -> Counter:
+    history = read_jsonl(RESULTS_FILE)
     stats: Counter = Counter()
+    resume_at = paused_until(history)
+    if resume_at:
+        logger.error("Facebook blocked us recently. Not running again before %s.", resume_at.isoformat(timespec="minutes"))
+        return stats
+    targets = pending(load_targets(), history)
+    logger.info("%d leads left to check; processing up to %d.", len(targets), limit)
+    if not targets:
+        return stats
+
     page_cache: Dict[str, Dict[str, Any]] = {}
     failures = 0
     with FacebookPageScraper(delay_sec=delay, headless=not headed) as scraper:
@@ -160,7 +217,13 @@ def scrape(limit: int, delay: float, headed: bool) -> Counter:
             elif url.lower() in page_cache:
                 page = page_cache[url.lower()]
             else:
-                page = scraper.fetch(url)
+                watchdog = threading.Timer(delay + PAGE_TIMEOUT_SEC, stop_stuck_page, (lead["id"], url))
+                watchdog.daemon = True
+                watchdog.start()
+                try:
+                    page = scraper.fetch(url)
+                finally:
+                    watchdog.cancel()
                 page_cache[url.lower()] = page
                 failures = failures + 1 if page["status"] in RETRYABLE else 0
 
@@ -258,6 +321,16 @@ def apply(write: bool, exclude: frozenset = frozenset()) -> Counter:
     pg = get_pg_connection()
     try:
         suppressed = load_suppressions(pg)
+        # One query instead of a transaction per lead that has nothing to gain
+        ids = ", ".join(str(int(i)) for i in matched)
+        gaps = {i: (not mob, blank(email)) for i, mob, email in pg.run(
+            f"SELECT id, has_mobile, email_published FROM businesses WHERE id IN ({ids});")}
+        for lead_id in list(matched):
+            no_mobile, no_email = gaps.get(lead_id, (False, False))
+            page = matched[lead_id]
+            if not ((no_mobile and any(is_au_mobile(p) for p in page["phones"])) or (no_email and page["emails"])):
+                del matched[lead_id]
+                stats["no_new_contact"] += 1
         for lead_id, result in matched.items():
             try:
                 stats[apply_one(pg, lead_id, result, suppressed, write)] += 1
@@ -281,10 +354,15 @@ def main() -> None:
     p_scrape.add_argument("--limit", type=int, default=20)
     p_scrape.add_argument("--delay", type=float, default=10.0, help="Seconds between pages (minimum 8)")
     p_scrape.add_argument("--headed", action="store_true", help="Show the browser window")
+    p_scrape.add_argument("--no-restart", action="store_true", help=argparse.SUPPRESS)
     p_apply = sub.add_parser("apply", help="Preview verified contacts, or save them with --write")
     p_apply.add_argument("--write", action="store_true", help="Save changes to the database")
     p_apply.add_argument("--exclude", type=int, nargs="*", default=[], metavar="LEAD_ID", help="Lead ids to skip")
     args = parser.parse_args()
+
+    if args.command == "scrape" and not args.no_restart:
+        options = ["scrape", "--delay", str(args.delay)] + (["--headed"] if args.headed else [])
+        sys.exit(run_with_restarts(__file__, options, args.limit, RESULTS_FILE))
 
     stats = scrape(args.limit, args.delay, args.headed) if args.command == "scrape" else apply(args.write, frozenset(args.exclude))
     logger.info("Summary: %s", dict(stats))
