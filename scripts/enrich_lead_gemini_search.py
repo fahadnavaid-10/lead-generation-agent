@@ -520,57 +520,81 @@ if __name__ == "__main__":
     parser.add_argument("--single-query", action="store_true", help="Use max 1 Serper query per lead")
     parser.add_argument("--save", action="store_true", help="Save verified findings back to Neon DB")
     parser.add_argument("--model", type=str, default="gemini-3.5-flash-lite", help="Gemini model name")
+    parser.add_argument("--daemon", action="store_true", help="Run continuously in 24/7 supervisor mode with rate-limit backoff")
+    parser.add_argument("--sleep-sec", type=int, default=15, help="Pause between batches in --daemon mode")
+    parser.add_argument("--exhausted-sleep-sec", type=int, default=900, help="Cooldown when all Gemini keys hit rate/quota limits")
     args = parser.parse_args()
 
     keys = get_gemini_keys()
 
     if args.from_db:
-        pg = get_pg_connection()
-        ensure_gemini_columns(pg)
-        leads_to_check = fetch_incomplete_leads_from_db(pg, limit=args.limit, no_serper=args.no_serper)
-        logger.info(f"Loaded {len(leads_to_check)} incomplete leads from Neon DB (save={args.save}, no_serper={args.no_serper}).")
-        stats = {
-            "processed": 0,
-            "gemini_calls": 0,
-            "serper_credits": 0,
-            "owners_found": 0,
-            "new_mobiles": 0,
-            "new_emails": 0,
-            "new_abns": 0,
-        }
-        for idx, lead in enumerate(leads_to_check, 1):
-            try:
-                res = enrich_single_lead_with_gemini(
-                    lead,
-                    api_keys=keys,
-                    model=args.model,
-                    use_serper=not args.no_serper,
-                    single_query=args.single_query,
-                )
-                stats["processed"] += 1
-                stats["serper_credits"] += res.get("serper_credits_used", 0)
-                if res.get("gemini_called"):
-                    stats["gemini_calls"] += 1
-
-                if args.save:
-                    save_gemini_result_to_db(pg, lead, res, stats)
-                else:
-                    print(json.dumps(res, indent=2, ensure_ascii=False))
-
-                if idx % 25 == 0:
-                    logger.info(f"Progress [{idx}/{len(leads_to_check)}] | Owners={stats['owners_found']} | Mobiles={stats['new_mobiles']} | Emails={stats['new_emails']} | ABNs={stats['new_abns']}")
-            except Exception as exc:
-                logger.error(f"Stopped/error on lead #{lead.get('id')} ({lead.get('business_name')}): {exc}")
-                if "All Gemini keys exhausted" in str(exc):
+        while True:
+            keys = get_gemini_keys()
+            pg = get_pg_connection()
+            ensure_gemini_columns(pg)
+            leads_to_check = fetch_incomplete_leads_from_db(pg, limit=args.limit, no_serper=args.no_serper)
+            if not leads_to_check:
+                pg.close()
+                if not args.daemon:
+                    logger.info("No incomplete leads left to enrich.")
                     break
+                logger.info("No incomplete leads in queue. Sleeping 60s...")
+                time.sleep(60)
+                continue
 
-        pg.close()
-        print("\n" + "=" * 65)
-        print("  GEMINI LEAD ENRICHMENT SUMMARY")
-        print("=" * 65)
-        for k, v in stats.items():
-            print(f"  {k:<18}: {v}")
-        print("=" * 65 + "\n")
+            logger.info(f"Loaded {len(leads_to_check)} incomplete leads from Neon DB (save={args.save}, no_serper={args.no_serper}).")
+            stats = {
+                "processed": 0,
+                "gemini_calls": 0,
+                "serper_credits": 0,
+                "owners_found": 0,
+                "new_mobiles": 0,
+                "new_emails": 0,
+                "new_abns": 0,
+            }
+            exhausted = False
+            for idx, lead in enumerate(leads_to_check, 1):
+                try:
+                    res = enrich_single_lead_with_gemini(
+                        lead,
+                        api_keys=keys,
+                        model=args.model,
+                        use_serper=not args.no_serper,
+                        single_query=args.single_query,
+                    )
+                    stats["processed"] += 1
+                    stats["serper_credits"] += res.get("serper_credits_used", 0)
+                    if res.get("gemini_called"):
+                        stats["gemini_calls"] += 1
+
+                    if args.save:
+                        save_gemini_result_to_db(pg, lead, res, stats)
+                    else:
+                        print(json.dumps(res, indent=2, ensure_ascii=False))
+
+                    if idx % 25 == 0:
+                        logger.info(f"Progress [{idx}/{len(leads_to_check)}] | Owners={stats['owners_found']} | Mobiles={stats['new_mobiles']} | Emails={stats['new_emails']} | ABNs={stats['new_abns']}")
+                except Exception as exc:
+                    logger.error(f"Stopped/error on lead #{lead.get('id')} ({lead.get('business_name')}): {exc}")
+                    if "All Gemini keys exhausted" in str(exc):
+                        exhausted = True
+                        break
+
+            pg.close()
+            print("\n" + "=" * 65)
+            print("  GEMINI LEAD ENRICHMENT SUMMARY")
+            print("=" * 65)
+            for k, v in stats.items():
+                print(f"  {k:<18}: {v}")
+            print("=" * 65 + "\n")
+
+            if not args.daemon:
+                break
+            if exhausted:
+                logger.warning(f"All Gemini keys rate-limited/exhausted. Cooling down for {args.exhausted_sleep_sec}s...")
+                time.sleep(args.exhausted_sleep_sec)
+            else:
+                time.sleep(args.sleep_sec)
     elif args.name:
         lead = {
             "business_name": args.name,
