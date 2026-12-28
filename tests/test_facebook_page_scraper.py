@@ -6,7 +6,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.collectors.facebook_page_scraper import (
+    FacebookPageScraper,
     classify_page,
+    is_low_priority_fb_url,
     match_page_to_lead,
     normalize_facebook_url,
     parse_page,
@@ -139,3 +141,98 @@ def test_scrape_stops_when_facebook_pushes_back(monkeypatch, tmp_path, statuses,
     ])
     job.scrape(limit=5, delay=10, headed=False)
     assert len(FakeScraper.fetched) == expected_fetches
+
+
+@pytest.mark.parametrize("url,expected", [
+    ("https://www.facebook.com/smithplumbing/", False),
+    ("https://www.facebook.com/pages/Smith-Plumbing/123/", False),
+    ("https://www.facebook.com/people/Smith/1000/", True),
+    ("https://www.facebook.com/p/Smith-1000/", True),
+    ("https://www.facebook.com/profile.php?id=123", True),
+    ("https://www.facebook.com/groups/plumbers", True),
+])
+def test_is_low_priority_fb_url(url, expected):
+    assert is_low_priority_fb_url(url) is expected
+
+
+def test_pending_prioritizes_missing_both_then_email_then_clean_url():
+    targets = [
+        {**lead(id=1, has_mobile=False, email_published="a@b.com.au"), "facebook_url": "https://facebook.com/mobileonly"},
+        {**lead(id=2, has_mobile=True, email_published=None), "facebook_url": "https://facebook.com/people/EmailOnly/100/"},
+        {**lead(id=3, has_mobile=True, email_published=None), "facebook_url": "https://facebook.com/emailonlyclean"},
+        {**lead(id=4, has_mobile=False, email_published=None), "facebook_url": "https://facebook.com/profile.php?id=999"},
+        {**lead(id=5, has_mobile=False, email_published=None), "facebook_url": "https://facebook.com/bothclean"},
+        {**lead(id=6, has_mobile=False, email_published=None), "facebook_url": "https://facebook.com/bothfailedonce"},
+    ]
+    history = [{"lead_id": 6, "status": "login_wall"}]
+    ordered_ids = [t["id"] for t in job.pending(targets, history)]
+    assert ordered_ids == [5, 4, 3, 2, 1, 6]
+
+
+def test_scraper_rotates_context_and_cools_down_on_login_wall(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("app.collectors.facebook_page_scraper.time.sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr("app.collectors.facebook_page_scraper.random.uniform", lambda a, b: 0.0)
+
+    class DummyLocator:
+        def __init__(self, text): self._text = text
+        def inner_text(self): return self._text
+
+    class DummyTextWait:
+        @property
+        def first(self): return self
+        def wait_for(self, timeout=0): pass
+
+    class DummyPage:
+        def __init__(self, scripted):
+            self._scripted = scripted
+            self._cur = None
+            self.url = ""
+
+        def route(self, *a, **kw): pass
+        def goto(self, url, **kw):
+            self._cur = self._scripted.pop(0)
+            self.url = self._cur["url"]
+            return type("Resp", (), {"status": 200})()
+        def get_by_text(self, *a, **kw): return DummyTextWait()
+        def wait_for_timeout(self, ms): pass
+        def locator(self, sel): return DummyLocator(self._cur["body"])
+        def title(self): return self._cur["title"]
+        def eval_on_selector_all(self, *a, **kw): return []
+
+    scripted = [
+        {"url": "https://www.facebook.com/a/", "title": TITLE, "body": BODY},
+        {"url": "https://www.facebook.com/b/", "title": TITLE, "body": BODY},
+        {"url": "https://www.facebook.com/login/?next=c", "title": "Log in to Facebook", "body": ""},
+        {"url": "https://www.facebook.com/d/", "title": TITLE, "body": BODY},
+    ]
+
+    contexts = []
+    class DummyContext:
+        def __init__(self):
+            self.closed = False
+            contexts.append(self)
+        def new_page(self): return DummyPage(scripted)
+        def close(self): self.closed = True
+
+    class DummyBrowser:
+        def new_context(self, **kw): return DummyContext()
+        def close(self): pass
+
+    scraper = FacebookPageScraper(delay_sec=8.0, context_rotate_every=2, login_wall_cooldown_sec=45.0)
+    scraper._browser = DummyBrowser()
+    scraper._reset_context()
+    assert len(contexts) == 1
+
+    assert scraper.fetch("https://www.facebook.com/a/")["status"] == "ok"
+    assert scraper.fetch("https://www.facebook.com/b/")["status"] == "ok"
+    assert len(contexts) == 1  # rotated before 3rd fetch
+
+    # 3rd fetch triggers rotation (2 fetches reached) AND hits login_wall -> resets context again + sets 45s cooldown
+    assert scraper.fetch("https://www.facebook.com/c/")["status"] == "login_wall"
+    assert len(contexts) == 3
+    assert contexts[0].closed and contexts[1].closed
+
+    # 4th fetch sleeps at least delay + cooldown (~53s)
+    assert scraper.fetch("https://www.facebook.com/d/")["status"] == "ok"
+    assert sleeps[-1] >= 52.0

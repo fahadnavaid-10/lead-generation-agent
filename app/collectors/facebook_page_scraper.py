@@ -12,6 +12,7 @@ NOTE: Facebook's robots.txt and terms prohibit automated collection without
 written permission. Running this is the operator's decision and risk.
 """
 
+import random
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -23,6 +24,8 @@ from app.enrich.contact_extract import extract_emails_from_html, extract_phones_
 from app.resolve.entity_match import clean_biz_name, extract_domain
 
 MIN_DELAY_SEC = 8.0
+DEFAULT_CONTEXT_ROTATE_EVERY = 4
+DEFAULT_LOGIN_WALL_COOLDOWN_SEC = 60.0
 
 # First path segments that are never a business page handle
 NON_PAGE_SEGMENTS = {
@@ -83,6 +86,15 @@ def normalize_facebook_url(url: Optional[str]) -> Optional[str]:
     if first in NON_PAGE_SEGMENTS or not re.fullmatch(r"[\w.\-]{3,}", unquote(parts[0])):
         return None
     return f"{base}/{parts[0]}/"
+
+
+def is_low_priority_fb_url(url: Optional[str]) -> bool:
+    """Return True for /people/, /p/, or /profile.php URLs that more often hit a login wall."""
+    norm = normalize_facebook_url(url)
+    if not norm:
+        return True
+    path = urlparse(norm).path.lower()
+    return path.startswith(("/people/", "/p/", "/profile.php"))
 
 
 def extract_intro(body_text: str) -> Optional[str]:
@@ -211,11 +223,43 @@ def match_page_to_lead(lead: Dict[str, Any], page: Dict[str, Any]) -> Tuple[bool
 class FacebookPageScraper:
     """Sequential reader. Use as a context manager."""
 
-    def __init__(self, delay_sec: float = 10.0, channel: Optional[str] = "chrome", headless: bool = True):
+    def __init__(
+        self,
+        delay_sec: float = 10.0,
+        channel: Optional[str] = "chrome",
+        headless: bool = True,
+        context_rotate_every: int = DEFAULT_CONTEXT_ROTATE_EVERY,
+        login_wall_cooldown_sec: float = DEFAULT_LOGIN_WALL_COOLDOWN_SEC,
+    ):
         self.delay_sec = max(MIN_DELAY_SEC, delay_sec)
         self.channel = channel
         self.headless = headless
+        self.context_rotate_every = max(0, int(context_rotate_every))
+        self.login_wall_cooldown_sec = max(0.0, float(login_wall_cooldown_sec))
         self._last_fetch = 0.0
+        self._context = None
+        self._page = None
+        self._fetches_in_context = 0
+        self._next_extra_wait = 0.0
+
+    def _reset_context(self) -> None:
+        if self._context is not None:
+            try:
+                self._context.close()
+            except Exception:
+                pass
+            self._context = None
+            self._page = None
+        self._context = self._browser.new_context(locale="en-AU")
+        self._page = self._context.new_page()
+        # We only read text, so don't make Facebook serve us media.
+        self._page.route(
+            "**/*",
+            lambda route: route.abort()
+            if route.request.resource_type in ("image", "media", "font")
+            else route.continue_(),
+        )
+        self._fetches_in_context = 0
 
     def __enter__(self) -> "FacebookPageScraper":
         from playwright.sync_api import sync_playwright
@@ -223,14 +267,7 @@ class FacebookPageScraper:
         self._pw = sync_playwright().start()
         try:
             self._browser = self._pw.chromium.launch(channel=self.channel, headless=self.headless)
-            self._page = self._browser.new_context(locale="en-AU").new_page()
-            # We only read text, so don't make Facebook serve us media.
-            self._page.route(
-                "**/*",
-                lambda route: route.abort()
-                if route.request.resource_type in ("image", "media", "font")
-                else route.continue_(),
-            )
+            self._reset_context()
         except Exception:
             self._pw.stop()
             raise
@@ -238,15 +275,32 @@ class FacebookPageScraper:
 
     def __exit__(self, *exc) -> None:
         try:
+            if self._context is not None:
+                try:
+                    self._context.close()
+                except Exception:
+                    pass
+                self._context = None
+                self._page = None
             self._browser.close()
         finally:
             self._pw.stop()
 
     def fetch(self, url: str) -> Dict[str, Any]:
-        wait = self.delay_sec - (time.monotonic() - self._last_fetch)
-        if self._last_fetch and wait > 0:
+        if self.context_rotate_every > 0 and self._fetches_in_context >= self.context_rotate_every:
+            self._reset_context()
+
+        extra_wait = self._next_extra_wait
+        self._next_extra_wait = 0.0
+        jitter = random.uniform(0.0, min(5.0, self.delay_sec * 0.25)) if self._last_fetch else 0.0
+        target_delay = (self.delay_sec + jitter if self._last_fetch else 0.0) + extra_wait
+        elapsed = (time.monotonic() - self._last_fetch) if self._last_fetch else 0.0
+        wait = target_delay - elapsed
+        if wait > 0:
             time.sleep(wait)
         self._last_fetch = time.monotonic()
+        self._fetches_in_context += 1
+
         try:
             response = self._page.goto(url, wait_until="domcontentloaded", timeout=30000)
             try:
@@ -258,6 +312,10 @@ class FacebookPageScraper:
             title = self._page.title()
             final_url = self._page.url
             status = classify_page(response.status if response else 0, final_url, title, body)
+            if status == "login_wall":
+                self._reset_context()
+                self._next_extra_wait = self.login_wall_cooldown_sec
+                return {"status": status, "final_url": final_url}
             if status != "ok":
                 return {"status": status, "final_url": final_url}
             links = self._page.eval_on_selector_all(

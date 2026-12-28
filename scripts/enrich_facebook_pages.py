@@ -30,7 +30,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from app.collectors.facebook_page_scraper import (
+    DEFAULT_LOGIN_WALL_COOLDOWN_SEC,
     FacebookPageScraper,
+    is_low_priority_fb_url,
     match_page_to_lead,
     normalize_facebook_url,
 )
@@ -94,13 +96,22 @@ def latest_results() -> Dict[int, Dict[str, Any]]:
     return {r["lead_id"]: r for r in read_jsonl(RESULTS_FILE)}
 
 
+def lead_priority_key(lead: Dict[str, Any]) -> tuple:
+    """Prioritize missing both mobile+email, then missing email, then missing mobile only; clean page slugs first."""
+    no_mobile = not lead.get("has_mobile")
+    no_email = blank(lead.get("email_published"))
+    gap_rank = 0 if (no_mobile and no_email) else (1 if no_email else 2)
+    url_rank = 1 if is_low_priority_fb_url(lead.get("facebook_url")) else 0
+    return (gap_rank, url_rank, int(lead["id"]))
+
+
 def pending(targets: List[Dict[str, Any]], history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Unchecked leads first, then failed ones, so dead links cannot hold up the queue."""
+    """Unchecked leads first, ordered by highest contact gap and cleanest Facebook URL."""
     finished = {r["lead_id"] for r in history if r["status"] not in RETRYABLE}
     # Being blocked says nothing about the lead itself, so it doesn't use up an attempt.
     failed = Counter(r["lead_id"] for r in history if r["status"] in RETRYABLE - {"blocked"})
     todo = [t for t in targets if t["id"] not in finished and failed[t["id"]] < MAX_ATTEMPTS]
-    return sorted(todo, key=lambda t: failed[t["id"]])  # stable: keeps id order
+    return sorted(todo, key=lambda t: (failed[t["id"]], *lead_priority_key(t)))
 
 
 def paused_until(history: List[Dict[str, Any]]) -> Optional[datetime]:
@@ -123,7 +134,13 @@ def load_targets() -> List[Dict[str, Any]]:
             FROM businesses
             WHERE {FB_URL_SQL} ILIKE '%facebook.com%'
               AND (COALESCE(has_mobile, FALSE) = FALSE OR COALESCE(TRIM(email_published), '') = '')
-            ORDER BY id;
+            ORDER BY
+              CASE
+                WHEN COALESCE(has_mobile, FALSE) = FALSE AND COALESCE(TRIM(email_published), '') = '' THEN 0
+                WHEN COALESCE(TRIM(email_published), '') = '' THEN 1
+                ELSE 2
+              END,
+              id;
         """)
     finally:
         pg.close()
@@ -217,7 +234,11 @@ def scrape(limit: int, delay: float, headed: bool) -> Counter:
             elif url.lower() in page_cache:
                 page = page_cache[url.lower()]
             else:
-                watchdog = threading.Timer(delay + PAGE_TIMEOUT_SEC, stop_stuck_page, (lead["id"], url))
+                watchdog = threading.Timer(
+                    delay + DEFAULT_LOGIN_WALL_COOLDOWN_SEC + PAGE_TIMEOUT_SEC,
+                    stop_stuck_page,
+                    (lead["id"], url),
+                )
                 watchdog.daemon = True
                 watchdog.start()
                 try:
