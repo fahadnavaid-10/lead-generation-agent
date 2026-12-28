@@ -18,7 +18,8 @@ MAILTO=""
 # Facebook scraper, daily (VPS time zone).
 # Midnight: find Facebook links on websites. 2am: read up to 500 Facebook pages.
 0 0 * * *   /bin/bash @APP_DIR@/deploy/run_job.sh fb_links scripts/find_facebook_links.py --limit 5000 --write
-0 2 * * *   /bin/bash @APP_DIR@/deploy/run_job.sh fb_pages scripts/enrich_facebook_pages.py scrape --limit 500
+0 */3 * * * /bin/bash @APP_DIR@/deploy/run_job.sh fb_pages scripts/enrich_facebook_pages.py scrape --limit 15 --delay 25
+30 5,17 * * * /bin/bash @APP_DIR@/deploy/run_job.sh fb_apply scripts/enrich_facebook_pages.py apply --write
 
 # Health check every 15 minutes; emails ALERT_EMAIL_TO if SMTP is set in .env.
 */15 * * * * /bin/bash @APP_DIR@/deploy/run_job.sh health_check scripts/health_check.py

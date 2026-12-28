@@ -13,7 +13,7 @@ set -euo pipefail
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BEGIN="# >>> leadgen scheduler >>>"
 END="# <<< leadgen scheduler <<<"
-JOBS="enrichment_worker serper_harvester system_heartbeat gemini_search_enricher fb_links fb_pages health_check"
+JOBS="enrichment_worker serper_harvester system_heartbeat gemini_search_enricher fb_links fb_pages fb_apply health_check"
 
 current_without_block() {
     # "crontab -l" fails when the user has no crontab yet; that just means it's empty.
