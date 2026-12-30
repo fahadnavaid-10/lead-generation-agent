@@ -863,12 +863,13 @@ class SerperLeadHarvesterNZ:
                         self._record_heartbeat(status="paused", details={"query": query})
                         time.sleep(5)
 
-                    # Independent daily credit quota for NZ harvester
-                    max_queries_str = os.getenv("SERPER_NZ_DAILY_MAX_QUERIES") or os.getenv("SERPER_NZ_MAX_QUERIES", "0")
+                    # Independent daily credit quota for NZ harvester (default 800/day; set 0 for unlimited)
+                    load_dotenv(override=True)
+                    max_queries_str = os.getenv("SERPER_NZ_DAILY_MAX_QUERIES") or os.getenv("SERPER_NZ_MAX_QUERIES") or "800"
                     try:
                         max_queries = int(max_queries_str.strip())
                     except (ValueError, AttributeError):
-                        max_queries = 0
+                        max_queries = 800
 
                     if max_queries > 0:
                         today_count = self.get_today_queries_count()
@@ -888,10 +889,10 @@ class SerperLeadHarvesterNZ:
                             while True:
                                 load_dotenv(override=True)
                                 try:
-                                    env_val = os.getenv("SERPER_NZ_DAILY_MAX_QUERIES") or os.getenv("SERPER_NZ_MAX_QUERIES", "0")
-                                    new_max = int(env_val.strip() or 0)
+                                    env_val = os.getenv("SERPER_NZ_DAILY_MAX_QUERIES") or os.getenv("SERPER_NZ_MAX_QUERIES") or "800"
+                                    new_max = int(env_val.strip())
                                 except (ValueError, AttributeError):
-                                    new_max = 0
+                                    new_max = 800
                                 current_today = self.get_today_queries_count()
                                 if new_max == 0 or current_today < new_max:
                                     logger.info(f"[RESUMING] NZ quota available ({current_today}/{new_max or 'unlimited'}).")
