@@ -36,6 +36,7 @@ export interface EvidenceRecord {
 
 export interface Lead {
   id: number;
+  country?: string;
   business_name: string;
   trading_name?: string;
   trade: string;

@@ -81,6 +81,7 @@ export const LeadTable: React.FC<LeadTableProps> = ({
   const [searchTerm, setSearchTerm] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [selectedTrade, setSelectedTrade] = useState("all");
+  const [selectedCountry, setSelectedCountry] = useState("all");
   const [selectedTier, setSelectedTier] = useState("all");
   const [selectedPhoneType, setSelectedPhoneType] = useState("all");
   const [selectedSource, setSelectedSource] = useState("all");
@@ -142,6 +143,7 @@ export const LeadTable: React.FC<LeadTableProps> = ({
     try {
       const params = new URLSearchParams();
       if (debouncedSearch.trim()) params.set("search", debouncedSearch.trim());
+      if (selectedCountry !== "all") params.set("country", selectedCountry);
       if (selectedTrade !== "all") params.set("trade", selectedTrade);
       if (selectedTier !== "all") params.set("tier", selectedTier);
       if (selectedPhoneType !== "all") params.set("phoneType", selectedPhoneType);
@@ -191,7 +193,7 @@ export const LeadTable: React.FC<LeadTableProps> = ({
   React.useEffect(() => {
     setCurrentPage(1);
     setSelectedLeadIds(new Set());
-  }, [debouncedSearch, selectedTrade, selectedTier, selectedPhoneType, selectedSource, selectedMemberFilter, onlyFounders, pageSize, selectedAssignedFilter]);
+  }, [debouncedSearch, selectedCountry, selectedTrade, selectedTier, selectedPhoneType, selectedSource, selectedMemberFilter, onlyFounders, pageSize, selectedAssignedFilter]);
 
   // Fetch paginated leads from /api/leads (connected to `businesses` table)
   React.useEffect(() => {
@@ -202,6 +204,7 @@ export const LeadTable: React.FC<LeadTableProps> = ({
     params.set("page", String(currentPage));
     params.set("pageSize", String(pageSize));
     if (debouncedSearch.trim()) params.set("search", debouncedSearch.trim());
+    if (selectedCountry !== "all") params.set("country", selectedCountry);
     if (selectedTrade !== "all") params.set("trade", selectedTrade);
     if (selectedTier !== "all") params.set("tier", selectedTier);
     if (selectedPhoneType !== "all") params.set("phoneType", selectedPhoneType);
@@ -251,7 +254,7 @@ export const LeadTable: React.FC<LeadTableProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [currentPage, pageSize, debouncedSearch, selectedTrade, selectedTier, selectedPhoneType, selectedSource, selectedMemberFilter, onlyFounders, selectedAssignedFilter, isManager, isAdmin, currentUser.id]);
+  }, [currentPage, pageSize, debouncedSearch, selectedCountry, selectedTrade, selectedTier, selectedPhoneType, selectedSource, selectedMemberFilter, onlyFounders, selectedAssignedFilter, isManager, isAdmin, currentUser.id]);
 
   // Manager Assign to Member Handler (Single or Bulk)
   const handleAssignToMember = async (memberIdToAssign: string | null) => {
@@ -645,6 +648,17 @@ export const LeadTable: React.FC<LeadTableProps> = ({
             )}
 
             <select
+              value={selectedCountry}
+              onChange={(e) => setSelectedCountry(e.target.value)}
+              aria-label="Country Filter"
+              className="px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-lg text-xs font-medium text-zinc-800 focus:outline-none focus:border-zinc-900 cursor-pointer"
+            >
+              <option value="all">All Countries</option>
+              <option value="AU">Australia (AU)</option>
+              <option value="NZ">New Zealand (NZ)</option>
+            </select>
+
+            <select
               value={selectedTier}
               onChange={(e) => setSelectedTier(e.target.value)}
               aria-label="Quality Tier Filter"
@@ -667,7 +681,7 @@ export const LeadTable: React.FC<LeadTableProps> = ({
               className="px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-lg text-xs font-medium text-zinc-800 focus:outline-none focus:border-zinc-900 cursor-pointer"
             >
               <option value="all">All Phone Types</option>
-              <option value="mobile">AU Mobile (04... / +61 4...)</option>
+              <option value="mobile">Mobile (AU +614 / NZ +642)</option>
               <option value="landline">Landline / Other</option>
               <option value="no_phone">No Phone</option>
             </select>
@@ -854,7 +868,18 @@ export const LeadTable: React.FC<LeadTableProps> = ({
 
                     <div className="flex items-center gap-1.5 text-xs text-zinc-500 mt-1 truncate">
                       <MapPin className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                      <span className="truncate">{lead.suburb}, NSW</span>
+                      <span className="truncate">
+                        {lead.suburb}{lead.state ? `, ${lead.state}` : ""}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-semibold shrink-0 border ${
+                          (lead.country || "AU").toUpperCase() === "NZ"
+                            ? "bg-sky-50 text-sky-700 border-sky-200"
+                            : "bg-zinc-100 text-zinc-600 border-zinc-200"
+                        }`}
+                      >
+                        {(lead.country || "AU").toUpperCase()}
+                      </span>
                       {lead.abn && (
                         <span className="font-mono text-[11px] text-zinc-400 shrink-0">
                           • ABN: {lead.abn}
@@ -882,7 +907,7 @@ export const LeadTable: React.FC<LeadTableProps> = ({
                     <div className="flex items-center gap-2 text-zinc-800 font-medium flex-wrap">
                       <Phone className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                       <span>{lead.phone || <span className="text-zinc-400 italic font-normal">No phone</span>}</span>
-                      {lead.phone && (lead.has_mobile || lead.phone.startsWith("+614") || lead.phone.startsWith("04")) && (
+                      {lead.phone && (lead.has_mobile || lead.phone.startsWith("+614") || lead.phone.startsWith("04") || lead.phone.startsWith("+642")) && (
                         <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/70">
                           Mobile
                         </span>
@@ -1068,7 +1093,18 @@ export const LeadTable: React.FC<LeadTableProps> = ({
                           <div className="text-[11px] text-zinc-500 mt-0.5 flex items-center gap-1.5 truncate max-w-[240px]">
                             <span className="capitalize shrink-0">{lead.trade}</span>
                             <span>•</span>
-                            <span className="truncate">{lead.suburb}, {lead.state || "NSW"}</span>
+                            <span className="truncate">
+                              {lead.suburb}{lead.state ? `, ${lead.state}` : ""}
+                            </span>
+                            <span
+                              className={`px-1 py-0.5 rounded text-[9px] font-semibold shrink-0 border ${
+                                (lead.country || "AU").toUpperCase() === "NZ"
+                                  ? "bg-sky-50 text-sky-700 border-sky-200"
+                                  : "bg-zinc-100 text-zinc-600 border-zinc-200"
+                              }`}
+                            >
+                              {(lead.country || "AU").toUpperCase()}
+                            </span>
                           </div>
                         </td>
 
@@ -1113,6 +1149,8 @@ export const LeadTable: React.FC<LeadTableProps> = ({
                                 {lead.entity_type}
                               </div>
                             </div>
+                          ) : (lead.country || "AU").toUpperCase() === "NZ" ? (
+                            <span className="text-zinc-400 text-[11px]">NZ Business</span>
                           ) : (
                             <span className="text-zinc-400 italic">Unverified</span>
                           )}
@@ -1123,7 +1161,7 @@ export const LeadTable: React.FC<LeadTableProps> = ({
                           <div className="font-medium text-zinc-900 flex items-center gap-1.5 flex-wrap">
                             <Phone className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                             <span>{lead.phone || <span className="text-zinc-400 italic font-normal">None</span>}</span>
-                            {lead.phone && (lead.has_mobile || lead.phone.startsWith("+614") || lead.phone.startsWith("04")) && (
+                            {lead.phone && (lead.has_mobile || lead.phone.startsWith("+614") || lead.phone.startsWith("04") || lead.phone.startsWith("+642")) && (
                               <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/70">
                                 Mobile
                               </span>

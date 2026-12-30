@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { prisma } from "@/lib/prisma";
+import { ensureCountryColumn, getAuTimezone } from "@/lib/leadsApiHelper";
 import { MOCK_LEADS, MOCK_USERS } from "@/data/mockData";
 
 export const dynamic = "force-dynamic";
@@ -63,33 +64,6 @@ function formatIndustry(trade?: string | null): string {
   return key
     .replace(/_/g, " ")
     .replace(/\b\w/g, (c) => c.toUpperCase());
-}
-
-function getAuTimezone(state?: string | null): string {
-  if (!state) return "";
-  const st = state.trim().toUpperCase();
-  const iana = STATE_TO_IANA_TZ[st];
-  if (!iana) return "";
-  try {
-    const parts = new Intl.DateTimeFormat("en-AU", {
-      timeZone: iana,
-      timeZoneName: "short",
-    }).formatToParts(new Date());
-    const tzName = parts.find((p) => p.type === "timeZoneName")?.value || "";
-    if (["AEDT", "AEST", "ACDT", "ACST", "AWST"].includes(tzName)) {
-      return tzName;
-    }
-  } catch {
-    // Fallback below
-  }
-  const month = new Date().getUTCMonth() + 1;
-  const inDst = month >= 10 || month <= 3;
-  if (["NSW", "ACT", "VIC", "TAS"].includes(st)) return inDst ? "AEDT" : "AEST";
-  if (st === "SA") return inDst ? "ACDT" : "ACST";
-  if (st === "QLD") return "AEST";
-  if (st === "NT") return "ACST";
-  if (st === "WA") return "AWST";
-  return "";
 }
 
 function formatAuAddress(
@@ -171,10 +145,13 @@ export async function GET(request: Request) {
       return generateMockCSVResponse(sessionUser, searchParams);
     }
 
+    await ensureCountryColumn();
+
     const search = searchParams.get("search")?.trim() || "";
     const trade = searchParams.get("trade")?.trim() || "all";
     const tier = searchParams.get("tier")?.trim() || "all";
     const state = searchParams.get("state")?.trim() || "all";
+    const country = (searchParams.get("country")?.trim() || "all").toUpperCase();
     const onlyFounders = searchParams.get("onlyFounders") === "true";
     const phoneType = searchParams.get("phoneType")?.trim() || "all";
     const managerIdParam = searchParams.get("managerId")?.trim();
@@ -271,6 +248,11 @@ export async function GET(request: Request) {
       }
     }
 
+    if (country === "AU" || country === "NZ") {
+      conditions.push(`COALESCE(b.country, 'AU') = $${paramIdx++}`);
+      params.push(country);
+    }
+
     if (state && state !== "all") {
       conditions.push(`b.state ILIKE $${paramIdx++}`);
       params.push(state);
@@ -282,9 +264,9 @@ export async function GET(request: Request) {
 
     if (phoneType && phoneType !== "all") {
       if (phoneType === "mobile" || phoneType === "au_mobile") {
-        conditions.push(`(b.phone_e164 ILIKE '+614%' OR b.phone_e164 ILIKE '04%' OR b.has_mobile = TRUE)`);
+        conditions.push(`(b.phone_e164 ILIKE '+614%' OR b.phone_e164 ILIKE '04%' OR b.phone_e164 ILIKE '+642%' OR b.has_mobile = TRUE)`);
       } else if (phoneType === "landline" || phoneType === "other") {
-        conditions.push(`(b.phone_e164 IS NOT NULL AND trim(b.phone_e164) != '' AND b.phone_e164 NOT ILIKE '+614%' AND b.phone_e164 NOT ILIKE '04%' AND (b.has_mobile = FALSE OR b.has_mobile IS NULL))`);
+        conditions.push(`(b.phone_e164 IS NOT NULL AND trim(b.phone_e164) != '' AND b.phone_e164 NOT ILIKE '+614%' AND b.phone_e164 NOT ILIKE '04%' AND b.phone_e164 NOT ILIKE '+642%' AND (b.has_mobile = FALSE OR b.has_mobile IS NULL))`);
       } else if (phoneType === "no_phone") {
         conditions.push(`(b.phone_e164 IS NULL OR trim(b.phone_e164) = '')`);
       }
@@ -296,6 +278,7 @@ export async function GET(request: Request) {
     const querySql = `
       SELECT 
         b.id,
+        COALESCE(b.country, 'AU') AS country,
         b.business_name,
         b.trading_name,
         b.trade,
@@ -347,7 +330,7 @@ export async function GET(request: Request) {
         escapeCSV(r.phone_e164),
         escapeCSV(formatAuAddress(r.address, r.suburb, r.state, r.postcode)),
         escapeCSV(formatIndustry(r.trade)),
-        escapeCSV(getAuTimezone(r.state)),
+        escapeCSV(getAuTimezone(r.state, r.country)),
       ];
       csvLines.push(line.join(","));
     }

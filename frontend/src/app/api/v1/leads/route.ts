@@ -42,6 +42,7 @@ export async function GET(request: Request) {
     const { searchParams } = new URL(request.url);
     const rawCategory = (searchParams.get("category") || searchParams.get("trade") || "all").trim();
     const statusParam = (searchParams.get("status") || "unused").trim().toLowerCase();
+    const countryParam = (searchParams.get("country") || "all").trim().toUpperCase();
     const stateParam = (searchParams.get("state") || "all").trim();
     const tierParam = (searchParams.get("tier") || "all").trim().toLowerCase();
     const hasMobileParam = searchParams.get("hasMobile")?.trim().toLowerCase();
@@ -85,6 +86,9 @@ export async function GET(request: Request) {
       } else if (statusParam === "used") {
         filtered = filtered.filter((l) => l.is_used);
       }
+      if (countryParam === "AU" || countryParam === "NZ") {
+        filtered = filtered.filter((l) => (l.country || "AU").toUpperCase() === countryParam);
+      }
       if (stateParam && stateParam.toLowerCase() !== "all") {
         filtered = filtered.filter((l) => l.state.toLowerCase() === stateParam.toLowerCase());
       }
@@ -92,9 +96,19 @@ export async function GET(request: Request) {
         filtered = filtered.filter((l) => l.tier.toLowerCase().includes(tierParam));
       }
       if (hasMobileParam === "true") {
-        filtered = filtered.filter((l) => l.has_mobile || l.phone.replace(/\s+/g, "").startsWith("+614"));
+        filtered = filtered.filter(
+          (l) =>
+            l.has_mobile ||
+            l.phone.replace(/\s+/g, "").startsWith("+614") ||
+            l.phone.replace(/\s+/g, "").startsWith("+642")
+        );
       } else if (hasMobileParam === "false") {
-        filtered = filtered.filter((l) => !l.has_mobile && !l.phone.replace(/\s+/g, "").startsWith("+614"));
+        filtered = filtered.filter(
+          (l) =>
+            !l.has_mobile &&
+            !l.phone.replace(/\s+/g, "").startsWith("+614") &&
+            !l.phone.replace(/\s+/g, "").startsWith("+642")
+        );
       }
 
       const total = filtered.length;
@@ -150,7 +164,12 @@ export async function GET(request: Request) {
       conditions.push(`COALESCE(is_used, FALSE) = TRUE`);
     }
 
-    // 3. State filter
+    // 3. Country & State filters
+    if (countryParam === "AU" || countryParam === "NZ") {
+      conditions.push(`COALESCE(country, 'AU') = $${idx++}`);
+      params.push(countryParam);
+    }
+
     if (stateParam && stateParam.toLowerCase() !== "all") {
       conditions.push(`UPPER(TRIM(state)) = $${idx++}`);
       params.push(stateParam.toUpperCase());
@@ -169,9 +188,9 @@ export async function GET(request: Request) {
 
     // 5. Mobile filter
     if (hasMobileParam === "true") {
-      conditions.push(`(has_mobile = TRUE OR phone_e164 ILIKE '+614%' OR phone_e164 ILIKE '04%')`);
+      conditions.push(`(has_mobile = TRUE OR phone_e164 ILIKE '+614%' OR phone_e164 ILIKE '04%' OR phone_e164 ILIKE '+642%')`);
     } else if (hasMobileParam === "false") {
-      conditions.push(`(COALESCE(has_mobile, FALSE) = FALSE AND COALESCE(phone_e164, '') NOT ILIKE '+614%')`);
+      conditions.push(`(COALESCE(has_mobile, FALSE) = FALSE AND COALESCE(phone_e164, '') NOT ILIKE '+614%' AND COALESCE(phone_e164, '') NOT ILIKE '+642%')`);
     }
 
     // 6. Exclude suppressed contacts
@@ -194,6 +213,7 @@ export async function GET(request: Request) {
     const dataSql = `
       SELECT
         id,
+        COALESCE(country, 'AU') AS country,
         business_name,
         trading_name,
         trade,

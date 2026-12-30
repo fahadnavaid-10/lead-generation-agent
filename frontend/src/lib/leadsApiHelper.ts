@@ -40,14 +40,38 @@ const STATE_TO_IANA_TZ: Record<string, string> = {
   WA: "Australia/Perth",
 };
 
+const NZ_REGION_CODES = new Set([
+  "AKL", "WGN", "CAN", "WKO", "BOP", "OTA", "HKB", "MWT",
+  "TKI", "NTL", "NSN", "MBH", "TAS", "STL", "GIS", "WTC",
+]);
+
 // In-memory state for mock mode (when DATABASE_URL is unset)
 export const mockUsedState = new Map<number, { used: boolean; usedAt: string | null }>();
 
 let schemaInitialized = false;
+let countryColumnInitialized = false;
+
+export async function ensureCountryColumn(): Promise<void> {
+  if (countryColumnInitialized || !process.env.DATABASE_URL) return;
+  try {
+    await prisma.$executeRawUnsafe(`
+      ALTER TABLE businesses
+      ADD COLUMN IF NOT EXISTS country TEXT NOT NULL DEFAULT 'AU';
+    `);
+    await prisma.$executeRawUnsafe(`
+      CREATE INDEX IF NOT EXISTS idx_businesses_country
+      ON businesses (country);
+    `);
+    countryColumnInitialized = true;
+  } catch (err) {
+    console.error("[leads] Country column ensure warning:", err);
+  }
+}
 
 export async function ensureUsedColumns(): Promise<void> {
   if (schemaInitialized || !process.env.DATABASE_URL) return;
   try {
+    await ensureCountryColumn();
     await prisma.$executeRawUnsafe(`
       ALTER TABLE businesses
       ADD COLUMN IF NOT EXISTS is_used BOOLEAN NOT NULL DEFAULT FALSE,
@@ -118,9 +142,27 @@ export function formatIndustry(trade?: string | null): string {
   return key.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
-export function getAuTimezone(state?: string | null): string {
+export function getAuTimezone(state?: string | null, country?: string | null): string {
+  const ctry = (country || "").trim().toUpperCase();
+  const st = (state || "").trim().toUpperCase();
+  if (ctry === "NZ" || NZ_REGION_CODES.has(st)) {
+    try {
+      const parts = new Intl.DateTimeFormat("en-NZ", {
+        timeZone: "Pacific/Auckland",
+        timeZoneName: "short",
+      }).formatToParts(new Date());
+      const tzName = parts.find((p) => p.type === "timeZoneName")?.value || "";
+      if (["NZDT", "NZST"].includes(tzName)) {
+        return tzName;
+      }
+    } catch {
+      // Fallback below
+    }
+    const month = new Date().getUTCMonth() + 1;
+    const inDst = month >= 10 || month <= 3;
+    return inDst ? "NZDT" : "NZST";
+  }
   if (!state) return "";
-  const st = state.trim().toUpperCase();
   const iana = STATE_TO_IANA_TZ[st];
   if (!iana) return "";
   try {
@@ -201,7 +243,8 @@ export function formatApiLeadRecord(r: any) {
     phone: (r.phone_e164 || r.phone || "").trim(),
     address: formatAuAddress(r.address, r.suburb, r.state, r.postcode),
     industry: formatIndustry(r.trade),
-    timezone: getAuTimezone(r.state),
+    timezone: getAuTimezone(r.state, r.country),
+    country: (r.country || "AU").trim().toUpperCase(),
     state: (r.state || "").trim(),
     suburb: (r.suburb || "").trim(),
     abn: (r.abn || "").trim(),

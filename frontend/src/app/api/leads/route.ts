@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { prisma } from "@/lib/prisma";
+import { ensureCountryColumn } from "@/lib/leadsApiHelper";
 import { MOCK_LEADS } from "@/data/mockData";
 import { Lead, LeadTier, EvidenceRecord } from "@/types";
 
@@ -11,6 +12,8 @@ export async function GET(request: Request) {
     if (!process.env.DATABASE_URL) {
       return NextResponse.json({ source: "mock", leads: MOCK_LEADS });
     }
+
+    await ensureCountryColumn();
 
     // Check authenticated user role via cookies
     const cookieStore = cookies();
@@ -35,6 +38,7 @@ export async function GET(request: Request) {
     const trade = searchParams.get("trade")?.trim() || "all";
     const tier = searchParams.get("tier")?.trim() || "all";
     const state = searchParams.get("state")?.trim() || "all";
+    const country = (searchParams.get("country")?.trim() || "all").toUpperCase();
     const onlyFounders = searchParams.get("onlyFounders") === "true";
     const source = searchParams.get("source")?.trim() || "all";
     const phoneType = searchParams.get("phoneType")?.trim() || searchParams.get("phone")?.trim() || "all";
@@ -145,6 +149,12 @@ export async function GET(request: Request) {
         }
       }
 
+      // Country filter (AU / NZ)
+      if (country === "AU" || country === "NZ") {
+        conditions.push(`COALESCE(country, 'AU') = $${paramIdx++}`);
+        params.push(country);
+      }
+
       // State filter
       if (state && state !== "all") {
         conditions.push(`state ILIKE $${paramIdx++}`);
@@ -161,12 +171,12 @@ export async function GET(request: Request) {
         conditions.push(`'facebook_page' = ANY(source_names)`);
       }
 
-      // Phone type filter (e.g. AU Mobile starting with 04 / +614, Landline & other, No phone)
+      // Phone type filter (AU mobile +614 / 04, NZ mobile +642, Landline & other, No phone)
       if (phoneType && phoneType !== "all") {
         if (phoneType === "mobile" || phoneType === "au_mobile") {
-          conditions.push(`(phone_e164 ILIKE '+614%' OR phone_e164 ILIKE '04%' OR has_mobile = TRUE)`);
+          conditions.push(`(phone_e164 ILIKE '+614%' OR phone_e164 ILIKE '04%' OR phone_e164 ILIKE '+642%' OR has_mobile = TRUE)`);
         } else if (phoneType === "landline" || phoneType === "other") {
-          conditions.push(`(phone_e164 IS NOT NULL AND trim(phone_e164) != '' AND phone_e164 NOT ILIKE '+614%' AND phone_e164 NOT ILIKE '04%' AND (has_mobile = FALSE OR has_mobile IS NULL))`);
+          conditions.push(`(phone_e164 IS NOT NULL AND trim(phone_e164) != '' AND phone_e164 NOT ILIKE '+614%' AND phone_e164 NOT ILIKE '04%' AND phone_e164 NOT ILIKE '+642%' AND (has_mobile = FALSE OR has_mobile IS NULL))`);
         } else if (phoneType === "no_phone") {
           conditions.push(`(phone_e164 IS NULL OR trim(phone_e164) = '')`);
         }
@@ -184,7 +194,7 @@ export async function GET(request: Request) {
     const offset = (page - 1) * pageSize;
     const rowsSql = `
       SELECT 
-        id, business_name, trading_name, trade, state, suburb, postcode, address,
+        id, COALESCE(country, 'AU') AS country, business_name, trading_name, trade, state, suburb, postcode, address,
         phone_e164, has_mobile, website, website_live, email_published, email_status,
         abn, abn_status, entity_type,
         owner_name_full, owner_display_name, owner_role, owner_source, owner_evidence_quote, owner_evidence_url, owner_verified,
@@ -261,6 +271,14 @@ export async function GET(request: Request) {
 
     // 5. Format to Lead interface
     const formattedLeads: Lead[] = rows.map((r) => {
+      const leadCountry = (r.country || "AU").trim().toUpperCase();
+      const isMobile = Boolean(
+        r.has_mobile ||
+          (r.phone_e164 &&
+            (r.phone_e164.startsWith("+614") ||
+              r.phone_e164.startsWith("04") ||
+              r.phone_e164.startsWith("+642")))
+      );
       // Tier normalization
       const rawTier = (r.tier || "").trim();
       let normalizedTier: LeadTier = "Low";
@@ -299,7 +317,9 @@ export async function GET(request: Request) {
           attachedEvidence.push({
             field: "phone_e164",
             value: r.phone_e164,
-            source_name: r.has_mobile ? "australian_mobile_carrier" : "google_places",
+            source_name: isMobile
+              ? (leadCountry === "NZ" ? "nz_mobile_carrier" : "australian_mobile_carrier")
+              : "google_places",
             source_url: r.website || "",
             confidence: 1.0,
             retrieved_at: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
@@ -330,23 +350,24 @@ export async function GET(request: Request) {
 
       return {
         id: r.id,
+        country: leadCountry,
         trade: r.trade || "general",
         tier: normalizedTier,
-        score: r.score || (r.owner_verified ? 85 : r.has_mobile ? 65 : 40),
-        state: r.state || "NSW",
-        suburb: r.suburb || "Sydney",
+        score: r.score || (r.owner_verified ? 85 : isMobile ? 65 : 40),
+        state: r.state || (leadCountry === "NZ" ? "" : "NSW"),
+        suburb: r.suburb || (leadCountry === "NZ" ? "" : "Sydney"),
         business_name: r.business_name || `Business #${r.id}`,
         trading_name: r.trading_name || undefined,
         abn: r.abn || "",
         abn_status: (r.abn_status as "Active" | "Cancelled") || "Active",
-        entity_type: r.entity_type || "Australian Private Company",
+        entity_type: r.entity_type || (leadCountry === "NZ" ? "New Zealand Business" : "Australian Private Company"),
         address: r.address || undefined,
         postcode: r.postcode || undefined,
         phone: r.phone_e164 || "",
-        phone_valid: Boolean(r.has_mobile || r.phone_e164),
-        has_mobile: Boolean(r.has_mobile || (r.phone_e164 && (r.phone_e164.startsWith("+614") || r.phone_e164.startsWith("04")))),
-        phone_type: (r.phone_e164 && (r.phone_e164.startsWith("+614") || r.phone_e164.startsWith("04") || r.has_mobile))
-          ? "AU Mobile"
+        phone_valid: Boolean(isMobile || r.phone_e164),
+        has_mobile: isMobile,
+        phone_type: isMobile
+          ? (leadCountry === "NZ" ? "NZ Mobile" : "AU Mobile")
           : (r.phone_e164 ? "Landline / Other" : "None"),
         website: r.website || "",
         website_live: Boolean(r.website_live),
