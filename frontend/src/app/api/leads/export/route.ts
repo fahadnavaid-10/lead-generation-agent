@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { prisma } from "@/lib/prisma";
 import { ensureCountryColumn, getAuTimezone } from "@/lib/leadsApiHelper";
+import { FEATURE_FLAGS } from "@/config/features";
 import { MOCK_LEADS, MOCK_USERS } from "@/data/mockData";
 
 export const dynamic = "force-dynamic";
@@ -248,7 +249,9 @@ export async function GET(request: Request) {
       }
     }
 
-    if (country === "AU" || country === "NZ") {
+    if (!FEATURE_FLAGS.ENABLE_NZ_LEADS) {
+      conditions.push(`COALESCE(b.country, 'AU') = 'AU'`);
+    } else if (country === "AU" || country === "NZ") {
       conditions.push(`COALESCE(b.country, 'AU') = $${paramIdx++}`);
       params.push(country);
     }

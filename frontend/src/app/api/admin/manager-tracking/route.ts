@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { prisma } from "@/lib/prisma";
+import { FEATURE_FLAGS } from "@/config/features";
+import { ensureCountryColumn } from "@/lib/leadsApiHelper";
 
 export const dynamic = "force-dynamic";
 
@@ -9,6 +11,8 @@ export async function GET() {
     if (!process.env.DATABASE_URL) {
       return NextResponse.json({ error: "Database not connected" }, { status: 500 });
     }
+
+    await ensureCountryColumn();
 
     // Authenticate session: Admin only
     const cookieStore = cookies();
@@ -54,6 +58,9 @@ export async function GET() {
       },
     });
 
+    const countryFilter = FEATURE_FLAGS.ENABLE_NZ_LEADS ? "" : "AND COALESCE(country, 'AU') = 'AU'";
+    const countryFilterB = FEATURE_FLAGS.ENABLE_NZ_LEADS ? "" : "AND COALESCE(b.country, 'AU') = 'AU'";
+
     // 3. Aggregate lead counts from `businesses` table
     // Counts per manager
     const managerLeadCounts = await prisma.$queryRawUnsafe<{ assigned_manager_id: string; total_leads: number; delegated_leads: number }[]>(`
@@ -62,7 +69,7 @@ export async function GET() {
         COUNT(*)::int AS total_leads,
         COUNT(CASE WHEN assigned_member_id IS NOT NULL AND trim(assigned_member_id) != '' THEN 1 END)::int AS delegated_leads
       FROM businesses
-      WHERE assigned_manager_id IS NOT NULL AND trim(assigned_manager_id) != ''
+      WHERE assigned_manager_id IS NOT NULL AND trim(assigned_manager_id) != '' ${countryFilter}
       GROUP BY assigned_manager_id;
     `);
     const managerCountsMap = new Map<string, { total: number; delegated: number }>();
@@ -79,7 +86,7 @@ export async function GET() {
         assigned_member_id, 
         COUNT(*)::int AS total_leads
       FROM businesses
-      WHERE assigned_member_id IS NOT NULL AND trim(assigned_member_id) != ''
+      WHERE assigned_member_id IS NOT NULL AND trim(assigned_member_id) != '' ${countryFilter}
       GROUP BY assigned_member_id;
     `);
     const memberCountsMap = new Map<string, number>();
@@ -128,7 +135,7 @@ export async function GET() {
       FROM businesses b
       LEFT JOIN user_lead_actions a 
         ON b.id = a.lead_id AND b.assigned_member_id = a.user_id
-      WHERE b.assigned_member_id IS NOT NULL AND trim(b.assigned_member_id) != ''
+      WHERE b.assigned_member_id IS NOT NULL AND trim(b.assigned_member_id) != '' ${countryFilterB}
       ORDER BY (a.id IS NOT NULL) DESC, b.assigned_member_at DESC NULLS LAST, b.id DESC;
     `);
 

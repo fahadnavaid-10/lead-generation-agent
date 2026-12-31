@@ -15,7 +15,18 @@
  *     2. The discovery allowance ribbon and per-tier badge counters are displayed.
  * 
  * To revert back to the limited quota model anytime, simply change `false` to `true` below!
+ *
+ * ============================================================================
+ * FEATURE_FLAGS.ENABLE_NZ_LEADS:
+ * ============================================================================
+ * - Controlled via `NEXT_PUBLIC_ENABLE_NZ_LEADS` env var in Vercel / .env.
+ * - When `false` (DEFAULT): New Zealand leads are hidden across the portal,
+ *   exports, manager tracking, and /api/v1/leads while the NZ harvester keeps
+ *   collecting them silently in Postgres.
+ * - To show NZ leads later: set `NEXT_PUBLIC_ENABLE_NZ_LEADS=true` in Vercel
+ *   and redeploy (no code changes needed).
  */
 export const FEATURE_FLAGS = {
   ENABLE_QUOTA_LIMITS: false,
+  ENABLE_NZ_LEADS: process.env.NEXT_PUBLIC_ENABLE_NZ_LEADS === "true",
 } as const;

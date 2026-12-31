@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { FEATURE_FLAGS } from "@/config/features";
 import { MOCK_LEADS } from "@/data/mockData";
 import {
   ensureUsedColumns,
@@ -86,7 +87,9 @@ export async function GET(request: Request) {
       } else if (statusParam === "used") {
         filtered = filtered.filter((l) => l.is_used);
       }
-      if (countryParam === "AU" || countryParam === "NZ") {
+      if (!FEATURE_FLAGS.ENABLE_NZ_LEADS) {
+        filtered = filtered.filter((l) => (l.country || "AU").toUpperCase() === "AU");
+      } else if (countryParam === "AU" || countryParam === "NZ") {
         filtered = filtered.filter((l) => (l.country || "AU").toUpperCase() === countryParam);
       }
       if (stateParam && stateParam.toLowerCase() !== "all") {
@@ -165,7 +168,9 @@ export async function GET(request: Request) {
     }
 
     // 3. Country & State filters
-    if (countryParam === "AU" || countryParam === "NZ") {
+    if (!FEATURE_FLAGS.ENABLE_NZ_LEADS) {
+      conditions.push(`COALESCE(country, 'AU') = 'AU'`);
+    } else if (countryParam === "AU" || countryParam === "NZ") {
       conditions.push(`COALESCE(country, 'AU') = $${idx++}`);
       params.push(countryParam);
     }

@@ -31,6 +31,7 @@ import {
 import { BusinessDetailModal } from "./BusinessDetailModal";
 import { FacebookScraperBadge } from "./FacebookScraperBadge";
 import { LeadNotesModal } from "./LeadNotesModal";
+import { FEATURE_FLAGS } from "../config/features";
 
 interface LeadTableProps {
   leads: Lead[];
@@ -143,7 +144,7 @@ export const LeadTable: React.FC<LeadTableProps> = ({
     try {
       const params = new URLSearchParams();
       if (debouncedSearch.trim()) params.set("search", debouncedSearch.trim());
-      if (selectedCountry !== "all") params.set("country", selectedCountry);
+      if (FEATURE_FLAGS.ENABLE_NZ_LEADS && selectedCountry !== "all") params.set("country", selectedCountry);
       if (selectedTrade !== "all") params.set("trade", selectedTrade);
       if (selectedTier !== "all") params.set("tier", selectedTier);
       if (selectedPhoneType !== "all") params.set("phoneType", selectedPhoneType);
@@ -204,7 +205,7 @@ export const LeadTable: React.FC<LeadTableProps> = ({
     params.set("page", String(currentPage));
     params.set("pageSize", String(pageSize));
     if (debouncedSearch.trim()) params.set("search", debouncedSearch.trim());
-    if (selectedCountry !== "all") params.set("country", selectedCountry);
+    if (FEATURE_FLAGS.ENABLE_NZ_LEADS && selectedCountry !== "all") params.set("country", selectedCountry);
     if (selectedTrade !== "all") params.set("trade", selectedTrade);
     if (selectedTier !== "all") params.set("tier", selectedTier);
     if (selectedPhoneType !== "all") params.set("phoneType", selectedPhoneType);
@@ -647,16 +648,18 @@ export const LeadTable: React.FC<LeadTableProps> = ({
               </select>
             )}
 
-            <select
-              value={selectedCountry}
-              onChange={(e) => setSelectedCountry(e.target.value)}
-              aria-label="Country Filter"
-              className="px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-lg text-xs font-medium text-zinc-800 focus:outline-none focus:border-zinc-900 cursor-pointer"
-            >
-              <option value="all">All Countries</option>
-              <option value="AU">Australia (AU)</option>
-              <option value="NZ">New Zealand (NZ)</option>
-            </select>
+            {FEATURE_FLAGS.ENABLE_NZ_LEADS && (
+              <select
+                value={selectedCountry}
+                onChange={(e) => setSelectedCountry(e.target.value)}
+                aria-label="Country Filter"
+                className="px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-lg text-xs font-medium text-zinc-800 focus:outline-none focus:border-zinc-900 cursor-pointer"
+              >
+                <option value="all">All Countries</option>
+                <option value="AU">Australia (AU)</option>
+                <option value="NZ">New Zealand (NZ)</option>
+              </select>
+            )}
 
             <select
               value={selectedTier}
@@ -681,7 +684,9 @@ export const LeadTable: React.FC<LeadTableProps> = ({
               className="px-3 py-2 bg-zinc-50 border border-zinc-200 rounded-lg text-xs font-medium text-zinc-800 focus:outline-none focus:border-zinc-900 cursor-pointer"
             >
               <option value="all">All Phone Types</option>
-              <option value="mobile">Mobile (AU +614 / NZ +642)</option>
+              <option value="mobile">
+                {FEATURE_FLAGS.ENABLE_NZ_LEADS ? "Mobile (AU +614 / NZ +642)" : "AU Mobile (04... / +61 4...)"}
+              </option>
               <option value="landline">Landline / Other</option>
               <option value="no_phone">No Phone</option>
             </select>
@@ -871,15 +876,17 @@ export const LeadTable: React.FC<LeadTableProps> = ({
                       <span className="truncate">
                         {lead.suburb}{lead.state ? `, ${lead.state}` : ""}
                       </span>
-                      <span
-                        className={`px-1.5 py-0.5 rounded text-[9px] font-semibold shrink-0 border ${
-                          (lead.country || "AU").toUpperCase() === "NZ"
-                            ? "bg-sky-50 text-sky-700 border-sky-200"
-                            : "bg-zinc-100 text-zinc-600 border-zinc-200"
-                        }`}
-                      >
-                        {(lead.country || "AU").toUpperCase()}
-                      </span>
+                      {FEATURE_FLAGS.ENABLE_NZ_LEADS && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-semibold shrink-0 border ${
+                            (lead.country || "AU").toUpperCase() === "NZ"
+                              ? "bg-sky-50 text-sky-700 border-sky-200"
+                              : "bg-zinc-100 text-zinc-600 border-zinc-200"
+                          }`}
+                        >
+                          {(lead.country || "AU").toUpperCase()}
+                        </span>
+                      )}
                       {lead.abn && (
                         <span className="font-mono text-[11px] text-zinc-400 shrink-0">
                           • ABN: {lead.abn}
@@ -1096,15 +1103,17 @@ export const LeadTable: React.FC<LeadTableProps> = ({
                             <span className="truncate">
                               {lead.suburb}{lead.state ? `, ${lead.state}` : ""}
                             </span>
-                            <span
-                              className={`px-1 py-0.5 rounded text-[9px] font-semibold shrink-0 border ${
-                                (lead.country || "AU").toUpperCase() === "NZ"
-                                  ? "bg-sky-50 text-sky-700 border-sky-200"
-                                  : "bg-zinc-100 text-zinc-600 border-zinc-200"
-                              }`}
-                            >
-                              {(lead.country || "AU").toUpperCase()}
-                            </span>
+                            {FEATURE_FLAGS.ENABLE_NZ_LEADS && (
+                              <span
+                                className={`px-1 py-0.5 rounded text-[9px] font-semibold shrink-0 border ${
+                                  (lead.country || "AU").toUpperCase() === "NZ"
+                                    ? "bg-sky-50 text-sky-700 border-sky-200"
+                                    : "bg-zinc-100 text-zinc-600 border-zinc-200"
+                                }`}
+                              >
+                                {(lead.country || "AU").toUpperCase()}
+                              </span>
+                            )}
                           </div>
                         </td>
 

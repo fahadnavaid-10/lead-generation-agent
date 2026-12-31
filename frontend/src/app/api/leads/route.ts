@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { prisma } from "@/lib/prisma";
 import { ensureCountryColumn } from "@/lib/leadsApiHelper";
+import { FEATURE_FLAGS } from "@/config/features";
 import { MOCK_LEADS } from "@/data/mockData";
 import { Lead, LeadTier, EvidenceRecord } from "@/types";
 
@@ -51,6 +52,11 @@ export async function GET(request: Request) {
     const conditions: string[] = ["1=1"];
     const params: (string | number)[] = [];
     let paramIdx = 1;
+
+    // Hide NZ leads everywhere (list + single-ID lookup) while ENABLE_NZ_LEADS is disabled
+    if (!FEATURE_FLAGS.ENABLE_NZ_LEADS) {
+      conditions.push(`COALESCE(country, 'AU') = 'AU'`);
+    }
 
     // 1. STRICT MEMBER ISOLATION:
     // A Member can ONLY EVER see leads assigned to them by their manager!
@@ -149,8 +155,8 @@ export async function GET(request: Request) {
         }
       }
 
-      // Country filter (AU / NZ)
-      if (country === "AU" || country === "NZ") {
+      // Country filter (AU / NZ) — only active when ENABLE_NZ_LEADS is enabled
+      if (FEATURE_FLAGS.ENABLE_NZ_LEADS && (country === "AU" || country === "NZ")) {
         conditions.push(`COALESCE(country, 'AU') = $${paramIdx++}`);
         params.push(country);
       }
@@ -228,9 +234,10 @@ export async function GET(request: Request) {
     // 4. Distinct trades list for UI dropdown
     let trades: string[] = [];
     try {
+      const tradeCountryClause = FEATURE_FLAGS.ENABLE_NZ_LEADS ? "" : "AND COALESCE(country, 'AU') = 'AU'";
       const distinctTrades = await prisma.$queryRawUnsafe<{ trade: string }[]>(`
         SELECT DISTINCT trade FROM businesses 
-        WHERE trade IS NOT NULL AND trim(trade) != '' 
+        WHERE trade IS NOT NULL AND trim(trade) != '' ${tradeCountryClause}
         ORDER BY trade ASC LIMIT 100;
       `);
       trades = distinctTrades.map((t) => t.trade);
